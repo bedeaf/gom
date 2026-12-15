@@ -1,6 +1,6 @@
 # gom: Game on-another Machine
 
-gom lets you play native Linux games you don't fully trust, at full speed, as if they were
+gom lets you play Linux and Windows games you don't fully trust, as if they were
 running on another computer. The game can't see your files, can't touch the internet, and
 can't spy on your desktop.
 
@@ -25,6 +25,7 @@ ln -s "$PWD/bin/gom" ~/.local/bin/gom
 gom --selftest                          # check that the sandbox really works on your machine
 gom ~/Games/Dusk/game/DUSK.x86_64       # run a game binary
 gom ~/Games/Zomboid/game                # or a folder: gom finds start.sh / *.sh / the binary
+gom "$HOME/Games/My Game/Game.exe"      # Windows game through Wine
 ```
 
 More options:
@@ -43,6 +44,29 @@ gom --reset NAME            # delete a profile
 
 In the game window, `Super+F` toggles fullscreen and `Super+G` toggles the keyboard grab.
 
+### Windows games
+
+Keep each game in its own folder. Run `gom "$HOME/Games/My Game/Game.exe"` or give gom
+the folder. A folder with Linux launchers still starts the Linux version. Use the path
+to the `.exe` to choose the Windows version. The file needs no executable bit.
+`gom --launchers DIR` lists the programs that shelf can import.
+
+gom looks for Wine and wineserver in `/usr/bin`, then checks Steam's default library for
+Proton, newest numbered release first. You can choose with `GOM_WINE=system` or
+`GOM_WINE=proton`. For Proton, gom mounts only the runtime's `files/` directory read-only
+in the game sandbox and starts its Wine directly. Proton 11 and later numbered versions
+use WoW64 by default. Games that need the Steam client, online activation or additional
+Windows components may fail to launch.
+
+Wine runs after gom-lock, with the same network, display, audio and filesystem restrictions
+as the game. The Windows C: drive lives in `~/.local/share/gom/NAME/home/.wine/drive_c`.
+On the first run gom sets up the Wine prefix before the game starts. It marks the prefix
+with `.gom-ready` only after Wine has saved its registry, so a run that is stopped during
+setup is set up again next time instead of leaving a prefix without sound or COM classes.
+The Z: drive shows the sandbox filesystem. Give unrelated games different profile names
+with `-n` if their directories have the same name. Windows launches reject `--direct-x`.
+Use `gom --dry-run GAME` to inspect the planned mounts and commands without launching.
+
 ### Installers
 
 Self-extracting installers (GOG/MojoSetup `.sh`, makeself, YAD installers from repacks) run
@@ -53,6 +77,10 @@ inside the sandbox like a game. They install into the profile's private home, wh
 gom ~/Games/Foo/foo-installer.sh                # install; pick /home/player as the target
 gom ~/.local/share/gom/Foo/home/Foo             # play: runs in the same profile, no overlay
 ```
+
+A Windows installer (a `setup.exe` from a CD image, say) installs into the profile's Wine
+drive C:. gom looks there too, in `Program Files`, `Program Files (x86)` and the top of C:,
+one folder deep for installers that put the game in a publisher folder.
 
 Nothing from the installer ever touches your real home.
 
@@ -71,6 +99,11 @@ Linux with Landlock turned on (most kernels from 6.x have it), `bubblewrap` 0.8 
 `python3`. I use it on Void Linux with X11, PulseAudio and an Intel iGPU. Other setups should
 work too, but I haven't tested them, so please run `gom --selftest` first.
 
+On a PipeWire desktop with PulseAudio compatibility, gom still uses a separate PulseAudio
+daemon for playback. If `/usr/bin/pulseaudio` is missing, gom can use a matching daemon at
+`~/.local/libexec/gom/pulseaudio`. Only the audio sandbox receives that file. The matching
+libraries and the native protocol and pipe sink modules need to be installed under `/usr`.
+
 ## How it works
 
 Every time you start a game, gom builds three small sandboxes with bubblewrap. They are
@@ -88,6 +121,7 @@ separate from each other, and none of them can see your home folder.
      every change goes into the profile, and the original folder stays exactly as it was
    - its own private home folder, which is where saves and settings end up
    - the GPU render node, so it stays fast
+   - the read-only Wine runtime for Windows games using Proton
 
 On top of the sandbox, every program is started through `gom-lock`, a small C helper. It turns
 on `no_new_privs`, Landlock and a seccomp filter, and sets some limits (no core dumps, a maximum
@@ -161,6 +195,7 @@ never reach the screen, while the normal X server and compositor copy every sing
 | `GOM_GAMESCOPE_ARGS` | extra gamescope flags, for example `-F fsr` | none |
 | `GOM_AUDIO_LATENCY_MS` | audio buffer size | 30 |
 | `GOM_NPROC` | max processes and threads for the game | 4096 |
+| `GOM_WINE` | Windows runtime selection (`auto`, `system`, `proton`) | auto |
 | `GOM_KEEP_COMPOSITOR` | `1` leaves picom (or another X compositor) running during games | off |
 
 While a game runs, gom stops the X compositor of that display (picom, compton, xcompmgr…) and
@@ -176,9 +211,10 @@ src/lock.c                 gom-lock: no_new_privs + Landlock + seccomp + limits,
 src/denied-syscalls.txt    blocked syscalls (numbers come from your kernel headers)
 src/gen-syscalls.sh        turns the list above into build/syscalls.h
 tests/attack.c             the fake evil game used by --selftest
+tests/windows.py           launcher discovery and sandbox command tests
 ```
 
-`make check` runs shellcheck and the self-test.
+`make check` runs shellcheck, the Windows launcher tests and the self-test.
 
 ## Disclaimer
 

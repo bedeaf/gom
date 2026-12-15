@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# gom: run untrusted native Linux games at full speed inside a layered sandbox.
+# gom: run Linux and Windows games inside a layered sandbox.
 #
 # One run = three separate bubblewrap cages, none of which can see your home directory:
 #   display cage : gamescope + its private Xwayland. The only process that talks to the host X server.
@@ -19,6 +19,9 @@ MY_GID=$(id -g)
 GUEST_HOME=/home/player
 GAME_MNT=/game
 LOCK_MNT=/opt/gom/lock
+WINE_MNT=/opt/gom/wine
+WINE_BIN='' PROTON_FILES=''
+PRIVATE_PA=$HOME/.local/libexec/gom/pulseaudio
 
 NAME='' AUDIO=1 WINDOWED=0 GAME_RES='' GRAB=0 DIRECT_X=0 SHELL_MODE=0 VERBOSE=0 DRYRUN=0
 BACKEND=sdl SELFTEST=0 RESET='' LIST=0 LAUNCHERS=''
@@ -35,8 +38,9 @@ usage() {
     cat <<'EOF'
 usage: gom [options] GAME [-- GAME_ARGS...]
 
-GAME is a game directory (launcher auto-detected) or the launcher itself
-(ELF binary or .sh script). The whole directory containing it is visible to the game.
+GAME is a game directory (launcher auto-detected), ELF binary, .sh script or Windows .exe.
+The whole directory containing it is visible to the game. Windows games use Wine inside
+the sandbox (GOM_WINE=auto, system or proton) with a private prefix in the profile.
 
 options:
   -n, --name NAME      profile name (default: derived from the game directory)
@@ -48,7 +52,7 @@ options:
       --shell          open a shell inside the game cage instead of the game (debugging)
       --keep-compositor  leave picom (or another X compositor) running during the game;
                        by default it is paused, because compositing the game window tears
-      --direct-x       UNSAFE: skip gamescope, give the game your real X server
+      --direct-x       UNSAFE, Linux only: skip gamescope, give the game your real X server
                        (it could then log keystrokes and read other windows)
   -v, --verbose        show game output live (always saved to the profile's last.log)
       --dry-run        print the cage command lines and exit
@@ -123,17 +127,21 @@ check_host() {
     [[ -n ${XDG_RUNTIME_DIR-} && -d $XDG_RUNTIME_DIR ]] || die "XDG_RUNTIME_DIR is not set"
     if (( ! DIRECT_X )); then need gamescope gamescope; fi
     if (( AUDIO )); then
-        if ! command -v pulseaudio >/dev/null 2>&1 || ! command -v pacat >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1; then
+        if [[ ! -x /usr/bin/pulseaudio && ! -x $PRIVATE_PA ]] ||
+           ! command -v pacat >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1; then
             warn "pulseaudio/pacat/python3 missing, audio disabled"; AUDIO=0
         elif [[ ! -S $XDG_RUNTIME_DIR/pulse/native ]]; then warn "no host PulseAudio socket, audio disabled"; AUDIO=0
         fi
     fi
+    # A dry run only prints commands. Real launches and the self-test always probe bwrap.
+    (( DRYRUN && ! SELFTEST )) && return 0
     bwrap --unshare-all --unshare-user --disable-userns --ro-bind / / true 2>/dev/null \
         || die "bubblewrap cannot create user namespaces on this system"
 }
 
 host_display_number() {
     local d=${DISPLAY-}
+    if (( DRYRUN )) && [[ -z $d ]]; then echo 0; return; fi
     [[ $d =~ ^(unix)?:([0-9]+)(\.[0-9]+)?$ ]] || die "DISPLAY='$d' is not a local X display"
     [[ -S /tmp/.X11-unix/X${BASH_REMATCH[2]} ]] || die "X socket /tmp/.X11-unix/X${BASH_REMATCH[2]} missing"
     printf '%s' "${BASH_REMATCH[2]}"
@@ -156,6 +164,47 @@ is_elf() { [[ -f $1 ]] && [[ $(head -c 4 -- "$1" | od -An -tx1 | tr -d ' \n') ==
 
 is_script() { [[ -f $1 ]] && [[ $(head -c 2 -- "$1") == '#!' ]]; }
 
+# Read just the DOS and PE header fields. Ignore DLLs renamed to .exe.
+is_windows_exe() {
+    local f=$1 offset signature flags
+    [[ -f $f && ! -L $f ]] || return 1
+    [[ $(od -An -tx1 -N2 -- "$f") == ' 4d 5a' ]] || return 1
+    offset=$(od -An -tu4 --endian=little -j60 -N4 -- "$f" 2>/dev/null) || return 1
+    (( offset >= 64 )) || return 1
+    signature=$(od -An -tx1 -j "$offset" -N4 -- "$f" 2>/dev/null) || return 1
+    [[ $signature == ' 50 45 00 00' ]] || return 1
+    flags=$(od -An -tu2 --endian=little -j "$((offset + 22))" -N2 -- "$f" 2>/dev/null) || return 1
+    (( (flags & 0x2002) == 2 ))
+}
+
+# Only look for known runtime layouts. Never run Wine or a Proton script on the host.
+select_wine() {
+    local mode=${GOM_WINE:-auto} root common dir
+    local -a releases
+    (( ! DIRECT_X )) || die "--direct-x is disabled for Windows games"
+    case $mode in auto|system|proton) ;; *) die "GOM_WINE must be auto, system or proton" ;; esac
+    if [[ $mode != proton && -x /usr/bin/wine && -x /usr/bin/wineserver ]]; then
+        WINE_BIN=/usr/bin
+        return
+    fi
+    [[ $mode != system ]] || die "system Wine and wineserver are required in /usr/bin"
+    for root in "$HOME/.local/share/Steam" "$HOME/.steam/steam"; do
+        common=$root/steamapps/common
+        [[ -d $common ]] || continue
+        # Newest numbered release first, then Experimental.
+        mapfile -d '' -t releases < <(printf '%s\0' "$common"/Proton\ [0-9]* | sort -zrV)
+        for dir in "${releases[@]}" "$common/Proton - Experimental"; do
+            [[ -n $dir && ! -L $dir && ! -L $dir/files ]] || continue
+            [[ -x $dir/files/bin/wine && -x $dir/files/bin/wineserver &&
+               -d $dir/files/lib/wine && -d $dir/files/share/wine ]] || continue
+            PROTON_FILES=$dir/files
+            WINE_BIN=$WINE_MNT/bin
+            return
+        done
+    done
+    die "no Wine runtime found for $LAUNCHER (install Wine or a recent Steam Proton)"
+}
+
 # Launcher candidates in DIR as "SCORE<TAB>NAME" lines, best first. Name matching the game
 # folder scores 2, a 64-bit build 1, a 32-bit one -1, setup/server/editor tools -2.
 # Libraries and crash reporters never count.
@@ -172,6 +221,14 @@ launcher_candidates() {
             is_elf "$f" && [[ -x $f ]] && c+=("$n")
         done
     fi
+    # Preserve the native choice in mixed Linux/Windows releases.
+    if (( ${#c[@]} == 0 )); then
+        for f in "$dir"/*.[eE][xX][eE]; do
+            n=${f##*/}
+            case ${n,,} in unins[0-9]*|uninstall*|*crashhandler*|*crashreport*) continue ;; esac
+            is_windows_exe "$f" && c+=("$n")
+        done
+    fi
     local -a ok=()
     for n in "${c[@]}"; do
         [[ $n == *[$'\t\n']* ]] && continue                                # keeps the output parseable
@@ -184,7 +241,7 @@ launcher_candidates() {
     key=$(printf '%s' "${base,,}" | tr -cd 'a-z0-9')
     for n in "${c[@]}"; do
         score=0
-        f=$(printf '%s' "${n,,}" | sed -E 's/\.(sh|x86_64|x86|bin|run)$//; s/[._-]?(x86_64|x64|64|x86|32)$//' | tr -cd 'a-z0-9')
+        f=$(printf '%s' "${n,,}" | sed -E 's/\.(sh|x86_64|x86|bin|run|exe)$//; s/[._-]?(x86_64|x64|64|x86|32)$//' | tr -cd 'a-z0-9')
         [[ -n $key && $f == "$key" ]] && score=$(( score + 2 ))
         case ${n,,} in *x86_64*|*64*) score=$(( score + 1 )) ;; *.x86|*x86|*32*) score=$(( score - 1 )) ;; esac
         [[ ${n,,} =~ (^|[^a-z])(setup|install|uninstall|config|configure|settings|update|updater|server|dedicated|editor|benchmark)([^a-z]|$) ]] &&
@@ -260,6 +317,9 @@ guard_dir() {
 }
 
 resolve_game() {
+    if [[ ${1,,} == *.exe && -L $1 ]]; then
+        die "refusing an .exe symlink, select the program in its own directory"
+    fi
     local t; t=$(readlink -f -- "$1") || die "not found: $1"
     [[ -e $t ]] || die "not found: $1"
     if [[ -d $t ]]; then GAME_DIR=$t; LAUNCHER=$(detect_launcher "$t")
@@ -275,6 +335,10 @@ resolve_game() {
         NAME=$owner
     fi
     guard_dir "$GAME_DIR"
+    if [[ ${LAUNCHER,,} == *.exe ]]; then
+        is_windows_exe "$GAME_DIR/$LAUNCHER" || die "invalid Windows executable: $LAUNCHER"
+        select_wine
+    fi
     if [[ -z $NAME ]]; then
         local base=${GAME_DIR##*/} parent
         parent=$(basename -- "$(dirname -- "$GAME_DIR")")
@@ -389,13 +453,20 @@ start_audio() {
     # The audio cage never touches the host sound server. Its PulseAudio renders into a FIFO,
     # and a host-side pacat (trusted, playback only) reads raw PCM from it. A fully compromised
     # audio cage can therefore do nothing but write sound samples into a pipe.
-    local -a c fs
+    local -a c fs extra_exec=()
+    local pa=/usr/bin/pulseaudio
     install -d -m 0700 "$RUN/audio"
     cage_base c; fs=(); sys_fs fs
+    # A PipeWire desktop may have the Pulse libraries and pacat but no daemon.
+    if [[ ! -x $pa ]]; then
+        pa=/opt/gom/pulseaudio
+        c+=(--ro-bind "$PRIVATE_PA" "$pa")
+        extra_exec=(--exec "$pa")
+    fi
     c+=("${fs[@]}" --bind "$RUN/audio" /audio
         --clearenv --setenv HOME /tmp --setenv XDG_RUNTIME_DIR /run --setenv PATH /usr/bin
-        -- "$LOCK_MNT" --quiet --nproc 64 --write /tmp --write /run --write /audio --exec /usr
-        -- pulseaudio -n --daemonize=no --system=no --use-pid-file=no
+        -- "$LOCK_MNT" --quiet --nproc 64 --write /tmp --write /run --write /audio --exec /usr "${extra_exec[@]}"
+        -- "$pa" -n --daemonize=no --system=no --use-pid-file=no
            --disallow-module-loading --disallow-exit --exit-idle-time=-1
            --disable-shm=yes --realtime=no --high-priority=no
            --log-target=stderr --log-level=error
@@ -429,7 +500,7 @@ os.execvp("pacat", ["pacat", "--playback", "--raw", "--format=s16le", "--rate=48
 }
 
 start_game() {
-    local -a c fs cmd
+    local -a c fs cmd runtime_exec=()
     cage_base c; fs=(); sys_fs fs
     c+=("${fs[@]}"
         --ro-bind-try /sys/dev/char /sys/dev/char
@@ -454,6 +525,10 @@ start_game() {
         c+=(--ro-bind "$RUN/x11/X$XNUM" "/tmp/.X11-unix/X$XNUM")
     fi
     if (( AUDIO )); then c+=(--ro-bind "$RUN/audio/native" "/run/user/$MY_UID/pulse/native"); fi
+    if [[ -n $PROTON_FILES ]]; then
+        c+=(--ro-bind "$PROTON_FILES" "$WINE_MNT")
+        runtime_exec=(--exec "$WINE_MNT")
+    fi
     local sub; sub=$(dirname -- "$LAUNCHER")
     c+=(--chdir "$gdir/${sub#.}"
         --clearenv
@@ -464,10 +539,20 @@ start_game() {
         --setenv SDL_VIDEODRIVER x11 --setenv GOM 1)
     (( DIRECT_X )) && c+=(--setenv XAUTHORITY /run/xauth)
     (( AUDIO )) && c+=(--setenv PULSE_SERVER "unix:/run/user/$MY_UID/pulse/native")
-    # --env comes last so it can override the defaults above. It only reaches the game cage,
+    if [[ -n $PROTON_FILES ]]; then
+        c+=(--setenv PATH "$WINE_BIN:/usr/local/bin:/usr/bin:/bin"
+            --setenv LD_LIBRARY_PATH "$WINE_MNT/lib/x86_64-linux-gnu:$WINE_MNT/lib/i386-linux-gnu"
+            --setenv WINEDLLPATH "$WINE_MNT/lib/vkd3d:$WINE_MNT/lib/wine")
+        # Proton 11 supports 32-bit Windows games with just the 64-bit Linux drivers.
+        if [[ $PROTON_FILES =~ /Proton\ ([0-9]+)(\.[0-9]+)*/files$ ]] && (( 10#${BASH_REMATCH[1]} >= 11 )); then
+            c+=(--setenv WINEARCH wow64)
+        fi
+    fi
+    # --env can override the defaults above. It only reaches the game cage,
     # which cannot see the host X server or sound server whatever DISPLAY or PULSE_SERVER say.
     local kv
     for kv in "${GAME_ENV[@]}"; do c+=(--setenv "${kv%%=*}" "${kv#*=}"); done
+    if [[ -n $WINE_BIN ]]; then c+=(--setenv WINEPREFIX "$GUEST_HOME/.wine"); fi
     (( SELFTEST )) && c+=(--setenv GOM_HOST_HOME "$HOME" --setenv GOM_HOST_RUNTIME "$XDG_RUNTIME_DIR"
                           --setenv GOM_HOST_USER "$(id -un)"
                           --setenv GOM_HOST_DISPLAY "${DISPLAY-}")
@@ -478,8 +563,30 @@ start_game() {
     c+=(-- "$LOCK_MNT" --nproc "${GOM_NPROC:-4096}"
            --write "$GUEST_HOME" --write /tmp --write /var/tmp --write "$GAME_MNT"
            --write /run/user --write /dev --dev /dev --write /proc
-           --exec /usr --exec "$GAME_MNT" --exec "$GUEST_HOME" --exec /tmp --exec /var/tmp --)
+           --exec /usr --exec "$GAME_MNT" --exec "$GUEST_HOME" --exec /tmp --exec /var/tmp "${runtime_exec[@]}" --)
     if (( SHELL_MODE )); then cmd=(/bin/bash -i)
+    elif [[ -n $WINE_BIN ]]; then
+        # Keep the cage alive for child processes and registry writes. Pass every path and
+        # game argument as a separate argument, never as part of the shell program.
+        #
+        # Wine writes .update-timestamp before it sets up the prefix, and its registry only
+        # reaches the disk when wineserver exits. If the cage is killed during the first run,
+        # Wine later treats the half-made prefix as complete: no COM classes, so no sound
+        # ("No audio hardware is available"). So the prefix is set up in a separate step
+        # first, and .gom-ready is written only after wineserver has saved everything.
+        # A new prefix is built beside the real one and moved in, so a kill leaves nothing
+        # half-done. An existing prefix without .gom-ready gets one forced update.
+        # One line, so that --dry-run prints it plainly. $0 = wineserver, $1 = wine.
+        local prog
+        # shellcheck disable=SC2016
+        {
+        prog='p=$WINEPREFIX; if [ ! -e "$p/.gom-ready" ]; then '
+        prog+='if [ -d "$p" ]; then WINEDEBUG=-all "$1" wineboot -u && "$0" -w && : > "$p/.gom-ready"; '
+        prog+='else rm -rf -- "$p.gom-new" && WINEPREFIX=$p.gom-new WINEDEBUG=-all "$1" wineboot -i && '
+        prog+='WINEPREFIX=$p.gom-new "$0" -w && : > "$p.gom-new/.gom-ready" && mv -- "$p.gom-new" "$p"; fi; fi; '
+        prog+='"$@"; rc=$?; "$0" -w; exit "$rc"'
+        }
+        cmd=(/bin/sh -c "$prog" "$WINE_BIN/wineserver" "$WINE_BIN/wine" "$gdir/$LAUNCHER")
     else launcher_cmd cmd "$GAME_DIR/$LAUNCHER" "$gdir/$LAUNCHER"
     fi
     c+=("${cmd[@]}" "${GAME_ARGS[@]}")
@@ -519,7 +626,7 @@ pause_compositor() {
     for n in "${COMPOSITORS[@]}"; do
         for pid in $(pgrep -u "$MY_UID" -x "$n"); do
             # only the compositor of the display the game appears on
-            [[ $(tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null | grep -m1 '^DISPLAY=') == "DISPLAY=${DISPLAY-}" ]] || continue
+            [[ $(grep -m1 '^DISPLAY=' < <(tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null)) == "DISPLAY=${DISPLAY-}" ]] || continue
             key=$(tr '\0' '\n' < "/proc/$pid/cmdline" 2>/dev/null | tee "$COMP_DIR/new" | md5sum | cut -c1-16)
             [[ -s $COMP_DIR/new ]] && mv -f -- "$COMP_DIR/new" "$COMP_DIR/cmd.$key"   # one per command line
             kill "$pid" 2>/dev/null && stopped+=("$pid")
@@ -563,8 +670,42 @@ resume_compositor() {
     return 0
 }
 
+# descendants ROOT: PIDs of every process below ROOT. Only kernel-given numbers are read,
+# so names chosen by the game cannot steer the walk outside the cage.
+descendants() {
+    local -A kids=()
+    local pid ppid k i=0
+    while read -r pid ppid; do kids[$ppid]+=" $pid"; done < <(ps -u "$MY_UID" -o pid=,ppid=)
+    local -a queue=("$1")
+    while (( i < ${#queue[@]} )); do
+        pid=${queue[i]}; i=$((i + 1))
+        for k in ${kids[$pid]-}; do queue+=("$k"); printf '%s\n' "$k"; done
+    done
+}
+
+# Wine keeps the registry in wineserver's memory. Tearing down the cage SIGKILLs it, which
+# loses every change since its last save (settings, first-run setup). SIGTERM makes it save
+# and exit, so ask every wineserver in the game cage to do that before the cage goes.
+stop_wineserver() {
+    [[ -n $GAME_PID && -n $WINE_BIN ]] || return 0
+    local p i comm
+    local -a ws=()
+    for p in $(descendants "$GAME_PID"); do
+        comm=$(cat "/proc/$p/comm" 2>/dev/null) || continue
+        [[ $comm == wineserver ]] && ws+=("$p")
+    done
+    (( ${#ws[@]} )) || return 0
+    kill -TERM "${ws[@]}" 2>/dev/null || return 0
+    for (( i = 0; i < 30; i++ )); do
+        kill -0 "${ws[@]}" 2>/dev/null || return 0
+        sleep 0.1
+    done
+    warn "wineserver did not exit within 3 s; unsaved Wine settings may be lost"
+}
+
 cleanup() {
     local p
+    stop_wineserver
     for p in "$GAME_PID" "$PACAT_PID" "$AUDIO_PID" "$DISPLAY_PID"; do
         [[ -n $p ]] && kill "$p" 2>/dev/null || true
     done
@@ -585,19 +726,38 @@ prepare_profile() {
     flock -n "$PROFILE_LOCK" || die "profile '$NAME' is already running"
     RUN=$(mktemp -d -- "$XDG_RUNTIME_DIR/gom.$NAME.XXXXXX")
     chmod 0700 -- "$RUN"
-    HOME_BEFORE=$(cd "$PROFILE/home" && printf '%s\n' *)
+    HOME_BEFORE=$(install_dirs)
+}
+
+# Folders an installer may have put a game in: the top level of the private home and, for
+# Windows installers, of drive C: and its Program Files folders. Wine's own folders never count.
+install_dirs() {
+    local h=$PROFILE/home drive=$PROFILE/home/.wine/drive_c d n
+    for d in "$h"/*/; do [[ -d $d ]] && printf '%s\n' "${d%/}"; done
+    for d in "$drive"/*/ "$drive/Program Files"/*/ "$drive/Program Files (x86)"/*/; do
+        [[ -d $d ]] || continue
+        d=${d%/}; n=${d##*/}
+        case $n in windows|users|ProgramData|"Program Files"|"Program Files (x86)"|"Common Files"|\
+                   "Internet Explorer"|"Windows Media Player"|"Windows NT") continue ;; esac
+        printf '%s\n' "$d"
+    done
 }
 
 # After an installer ran: point at the game folders it created in the private home.
+# Windows installers often nest the game in a publisher folder, so look one level down too.
 report_installed() {
-    local d n
-    for d in "$PROFILE/home"/*/; do
-        d=${d%/}; n=${d##*/}
-        grep -qxF -- "$n" <<<"$HOME_BEFORE" && continue
-        [[ -n $(launcher_candidates "$d") ]] || continue
+    local d s
+    while IFS= read -r d; do
+        grep -qxF -- "$d" <<<"$HOME_BEFORE" && continue
+        if [[ -z $(launcher_candidates "$d") ]]; then
+            for s in "$d"/*/; do
+                [[ -d $s && -n $(launcher_candidates "${s%/}") ]] && { d=${s%/}; break; }
+            done
+            [[ -n $(launcher_candidates "$d") ]] || continue
+        fi
         info "new game folder in the private home: $d"
         info "start it with: gom $(printf '%q' "$d")"
-    done
+    done < <(install_dirs)
     return 0
 }
 
@@ -684,7 +844,9 @@ selftest() {
     local binds; binds=$(grep -oE -- '--(ro-|dev-)?bind(-try)? [^ ]+' <<<"$dry" | awk '{ print $2 }')
     t "no cage is given the host sound server"      absent_in "$XDG_RUNTIME_DIR/pulse" <(printf '%s\n' "$binds")
     t "no cage is given the host D-Bus / PipeWire"  absent_in "$XDG_RUNTIME_DIR/bus" <(printf '%s\n' "$binds")
-    t "no cage is given any part of your home"      absent_in "^$h\(/\|$\)" <(printf '%s\n' "$binds" | grep -v "^$DATA/selftest/" | grep -v "^$GOM_ROOT/")
+    # The private PulseAudio daemon is one read-only file, and only the audio cage gets it.
+    t "no cage is given any part of your home"      absent_in "^$h\(/\|$\)" <(printf '%s\n' "$binds" | grep -v "^$DATA/selftest/" | grep -v "^$GOM_ROOT/" | grep -vxF -- "$PRIVATE_PA")
+    t "private PulseAudio goes only to the audio cage" absent_in "$PRIVATE_PA" <(grep -vF module-pipe-sink <<<"$dry")
     t "only gamescope's cage is given host X"       [ "$(grep -o "/tmp/.X11-unix/X${DISPLAY#*:}" <<<"$dry" | wc -l)" -le 2 ]
     t "attack binary reported no open barrier"      grep -q '^RESULT all-blocked' "$DATA/selftest/last.log"
     rm -rf -- "${DATA:?}/selftest" "$game"
