@@ -27,6 +27,7 @@ NAME='' AUDIO=1 WINDOWED=0 GAME_RES='' GRAB=0 DIRECT_X=0 SHELL_MODE=0 VERBOSE=0 
 BACKEND=sdl SELFTEST=0 RESET='' LIST=0 LAUNCHERS=''
 RUN='' DISPLAY_PID='' AUDIO_PID='' PACAT_PID='' GAME_PID='' XNUM='' SHELL_RC=0
 HOME_GAME='' PROFILE_LOCK='' HOME_BEFORE='' KEEP_COMPOSITOR=${GOM_KEEP_COMPOSITOR:-0} COMP_DIR='' COMP_HOLD=''
+KEEP_NOTIFY=${GOM_KEEP_NOTIFICATIONS:-0}
 declare -a GAME_ARGS=() GAME_ENV=()
 
 die()  { printf 'gom: error: %s\n' "$*" >&2; exit 1; }
@@ -52,6 +53,8 @@ options:
       --shell          open a shell inside the game cage instead of the game (debugging)
       --keep-compositor  leave picom (or another X compositor) running during the game;
                        by default it is paused, because compositing the game window tears
+      --keep-notifications  show dunst notifications during the game; by default they
+                       wait until it ends, because a popup over the game makes it tear
       --direct-x       UNSAFE, Linux only: skip gamescope, give the game your real X server
                        (it could then log keystrokes and read other windows)
   -v, --verbose        show game output live (always saved to the profile's last.log)
@@ -90,6 +93,7 @@ parse_args() {
             --shell) SHELL_MODE=1 ;;
             --direct-x) DIRECT_X=1 ;;
             --keep-compositor) KEEP_COMPOSITOR=1 ;;
+            --keep-notifications) KEEP_NOTIFY=1 ;;
             -v|--verbose) VERBOSE=1 ;;
             --dry-run) DRYRUN=1 ;;
             --list) LIST=1 ;;
@@ -614,8 +618,33 @@ start_game() {
 # stopped, and it is started again, with its exact command line, when the last game ends.
 COMPOSITORS=(picom compton xcompmgr compfy fastcompmgr)
 
+# A fullscreen game is shown tear-free only while the X server can page-flip its frames:
+# Present flips a window only when nothing covers any part of it (present_check_flip in
+# xserver's present_scmd.c). A notification popup above it makes every frame a copy into the
+# front buffer, and the modesetting driver of Xorg 21.1 has no TearFree to hide the copy
+# racing the scanout. Measured with gamescope: 100% flips, 100% copies while dunst showed a
+# popup. So dunst holds its notifications until the last game ends, unless the user paused it
+# already (then gom leaves it alone).
+pause_notifications() {
+    (( KEEP_NOTIFY )) && return 0
+    command -v dunstctl >/dev/null 2>&1 || return 0
+    pgrep -u "$MY_UID" -x dunst >/dev/null || return 0     # never start dunst through D-Bus
+    [[ -e $COMP_DIR/dunst ]] && return 0                    # another game paused it
+    [[ $(timeout 2 dunstctl is-paused 2>/dev/null) == false ]] || return 0
+    timeout 2 dunstctl set-paused true >/dev/null 2>&1 || return 0
+    : > "$COMP_DIR/dunst"
+    info "notifications wait until the game ends (a popup over the game makes it tear)"
+}
+
+resume_notifications() {
+    [[ -e $COMP_DIR/dunst ]] || return 0
+    rm -f -- "$COMP_DIR/dunst"
+    timeout 2 dunstctl set-paused false >/dev/null 2>&1 || true
+}
+
 pause_compositor() {
-    (( KEEP_COMPOSITOR || DRYRUN || SELFTEST )) && return 0
+    (( DRYRUN || SELFTEST )) && return 0
+    (( KEEP_COMPOSITOR && KEEP_NOTIFY )) && return 0
     COMP_DIR=${XDG_RUNTIME_DIR:-/tmp}/gom-compositor
     install -d -m 0700 "$COMP_DIR"
     local l n pid i key stopped=()
@@ -623,6 +652,8 @@ pause_compositor() {
     flock "$l"
     COMP_HOLD=$COMP_DIR/hold.$$
     : > "$COMP_HOLD"
+    pause_notifications
+    (( KEEP_COMPOSITOR )) && { exec {l}>&-; return 0; }
     for n in "${COMPOSITORS[@]}"; do
         for pid in $(pgrep -u "$MY_UID" -x "$n"); do
             # only the compositor of the display the game appears on
@@ -654,6 +685,7 @@ resume_compositor() {
         if kill -0 "${h##*.}" 2>/dev/null; then others=1; else rm -f -- "$h"; fi
     done
     if (( ! others )); then          # the last game ended (or an earlier gom died): bring it back
+        resume_notifications
         for f in "$COMP_DIR"/cmd.*; do
             mapfile -t argv < "$f"
             rm -f -- "$f"

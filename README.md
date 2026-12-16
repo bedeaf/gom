@@ -37,6 +37,7 @@ gom -m GAME                 # no sound
 gom -e SDL_AUDIODRIVER=pulse GAME   # set an environment variable for the game (repeatable)
 gom --shell GAME            # open a shell in the same sandbox the game gets
 gom --keep-compositor GAME  # leave picom running (by default it is paused during the game)
+gom --keep-notifications GAME  # show dunst popups during the game (they make it tear)
 gom --list                  # show profiles (saves and settings)
 gom --launchers DIR         # what gom would start in DIR (exit 3: you must pick, 4: nothing)
 gom --reset NAME            # delete a profile
@@ -197,11 +198,18 @@ never reach the screen, while the normal X server and compositor copy every sing
 | `GOM_NPROC` | max processes and threads for the game | 4096 |
 | `GOM_WINE` | Windows runtime selection (`auto`, `system`, `proton`) | auto |
 | `GOM_KEEP_COMPOSITOR` | `1` leaves picom (or another X compositor) running during games | off |
+| `GOM_KEEP_NOTIFICATIONS` | `1` lets dunst show notifications during games | off |
 
 While a game runs, gom stops the X compositor of that display (picom, compton, xcompmgr…) and
 starts it again with the same command line when the last game ends. On X with the modesetting
 driver, which has no TearFree, compositing gamescope's window tore badly; only no compositor at
 all gave clean frames, even compared with picom's own per-window unredirect.
+
+For the same reason gom pauses dunst while a game runs; its notifications wait and appear when
+the last game ends. The X server page-flips a fullscreen window's frames (tear-free) only while
+nothing covers any part of it. Measured with gamescope: every frame was flipped, but every frame
+was copied into the front buffer, which can tear, for as long as a dunst popup was on screen. If
+you paused dunst yourself, gom leaves it paused. `--keep-notifications` turns this off.
 
 ## Files
 
